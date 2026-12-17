@@ -1,0 +1,10 @@
+{
+  "id": "mongodb",
+  "kind": "mongodb",
+  "name": "MongoDB",
+  "description": "MongoDB 4.4 至 8.0 与 Atlas（纯 Go 官方驱动，支持 SRV、TLS、SCRAM 认证与文档浏览）",
+  "version": "0.1.0",
+  "apiVersion": "0.1.8",
+  "executable": "docklet-driver-mongodb",
+  "settings": []
+}
