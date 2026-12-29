@@ -28,8 +28,115 @@ const (
 type mongoConn struct {
 	client     *mongo.Client
 	defaultDB  string
+	serverInfo string
 	mu         sync.RWMutex
 	activeDB   string
+}
+
+func (c *mongoConn) queryErr(err error, op string) *DatabaseError {
+	return mongoQueryError(err, c.serverInfo, op)
+}
+
+func mongoQueryError(err error, server, op string) *DatabaseError {
+	if err == nil {
+		return nil
+	}
+	if dbErr, ok := err.(*DatabaseError); ok {
+		return dbErr
+	}
+	var sqlState *string
+	var codePart string
+	var cmdErr mongo.CommandError
+	if errors.As(err, &cmdErr) && cmdErr.Code != 0 {
+		s := fmt.Sprintf("MONGO-%d", cmdErr.Code)
+		sqlState = &s
+		if cmdErr.Name != "" {
+			codePart = fmt.Sprintf("Code %d (%s)", cmdErr.Code, cmdErr.Name)
+		} else {
+			codePart = fmt.Sprintf("Code %d", cmdErr.Code)
+		}
+	}
+	msg := err.Error()
+	ctxParts := make([]string, 0, 3)
+	if srv := strings.TrimSpace(server); srv != "" {
+		ctxParts = append(ctxParts, "server: "+srv)
+	}
+	if codePart != "" {
+		ctxParts = append(ctxParts, codePart)
+	}
+	if opName := strings.TrimSpace(op); opName != "" {
+		ctxParts = append(ctxParts, "op: "+opName)
+	}
+	if len(ctxParts) > 0 && !strings.Contains(msg, "\n[server:") {
+		msg += "\n[" + strings.Join(ctxParts, " | ") + "]"
+	}
+	return &DatabaseError{Code: "query", Message: msg, SQLState: sqlState}
+}
+
+// formatMongoServerVersion identifies MongoDB and wire-compatible derivatives (FerretDB,
+// Amazon DocumentDB, Azure Cosmos DB, Percona Server for MongoDB) from a buildInfo response.
+func formatMongoServerVersion(info bson.M) string {
+	ver, _ := info["version"].(string)
+	ver = strings.TrimSpace(ver)
+	gitVer, _ := info["gitVersion"].(string)
+	lcGit := strings.ToLower(gitVer)
+
+	// 1. FerretDB exposes `ferretdb: { version: "..." }` or `ferretdbVersion`.
+	if fVer, ok := info["ferretdbVersion"].(string); ok && strings.TrimSpace(fVer) != "" {
+		fv := strings.TrimSpace(fVer)
+		if ver != "" {
+			return fmt.Sprintf("FerretDB %s (MongoDB %s)", fv, ver)
+		}
+		return "FerretDB " + fv
+	}
+	if fObj, ok := info["ferretdb"].(bson.M); ok {
+		if fVer, ok := fObj["version"].(string); ok && strings.TrimSpace(fVer) != "" {
+			fv := strings.TrimSpace(fVer)
+			if ver != "" {
+				return fmt.Sprintf("FerretDB %s (MongoDB %s)", fv, ver)
+			}
+			return "FerretDB " + fv
+		}
+	}
+	if strings.Contains(lcGit, "ferretdb") {
+		if ver != "" {
+			return "FerretDB (MongoDB " + ver + ")"
+		}
+		return "FerretDB"
+	}
+
+	// 2. Amazon DocumentDB
+	if strings.Contains(lcGit, "docdb") || strings.Contains(strings.ToLower(ver), "documentdb") {
+		if ver != "" {
+			return "Amazon DocumentDB (" + ver + ")"
+		}
+		return "Amazon DocumentDB"
+	}
+
+	// 3. Azure Cosmos DB for MongoDB
+	if _, ok := info["_t"]; ok || strings.Contains(lcGit, "cosmos") {
+		if ver != "" {
+			return "Azure Cosmos DB (MongoDB " + ver + ")"
+		}
+		return "Azure Cosmos DB"
+	}
+
+	// 4. Percona Server for MongoDB
+	if pVer, ok := info["psmdbVersion"].(string); ok && strings.TrimSpace(pVer) != "" {
+		return "Percona MongoDB " + strings.TrimSpace(pVer)
+	}
+
+	if ver == "" {
+		return ""
+	}
+	if mods, ok := info["modules"].(bson.A); ok {
+		for _, m := range mods {
+			if s, ok := m.(string); ok && strings.EqualFold(strings.TrimSpace(s), "enterprise") {
+				return "MongoDB " + ver + " (Enterprise)"
+			}
+		}
+	}
+	return "MongoDB " + ver
 }
 
 func (c *mongoConn) currentDB() string {
@@ -216,14 +323,12 @@ func dialMongo(cfg ConnectionConfig, password *string) (*mongo.Client, string, *
 	var versionStr *string
 	var info bson.M
 	if err := client.Database("admin").RunCommand(ctx, bson.D{{Key: "buildInfo", Value: 1}}).Decode(&info); err == nil {
-		if v, ok := info["version"].(string); ok && v != "" {
-			s := "MongoDB " + v
+		if s := formatMongoServerVersion(info); s != "" {
 			versionStr = &s
 		}
 	} else if defaultDB != "" {
 		if err := client.Database(defaultDB).RunCommand(ctx, bson.D{{Key: "buildInfo", Value: 1}}).Decode(&info); err == nil {
-			if v, ok := info["version"].(string); ok && v != "" {
-				s := "MongoDB " + v
+			if s := formatMongoServerVersion(info); s != "" {
 				versionStr = &s
 			}
 		}
@@ -238,11 +343,16 @@ func (d *MongoDriver) Connect(cfg ConnectionConfig, password *string) (Connectio
 		return ConnectionSummary{}, err
 	}
 	id := fmt.Sprintf("mongo-%d", d.seq.Add(1))
+	serverInfo := ""
+	if versionStr != nil {
+		serverInfo = *versionStr
+	}
 	d.mu.Lock()
 	d.conns[id] = &mongoConn{
-		client:    client,
-		defaultDB: defaultDB,
-		activeDB:  defaultDB,
+		client:     client,
+		defaultDB:  defaultDB,
+		serverInfo: serverInfo,
+		activeDB:   defaultDB,
 	}
 	d.mu.Unlock()
 	return ConnectionSummary{ID: id, Kind: "mongodb", ServerVersion: versionStr}, nil
@@ -304,7 +414,7 @@ func (d *MongoDriver) ListSchemas(connID string) ([]SchemaInfo, error) {
 		if c.defaultDB != "" {
 			return []SchemaInfo{{Name: c.defaultDB}}, nil
 		}
-		return nil, queryError(err.Error())
+		return nil, c.queryErr(err, "list_schemas")
 	}
 
 	sort.Slice(names, func(i, j int) bool {
@@ -335,7 +445,25 @@ func (d *MongoDriver) listCollectionsByType(connID, dbName string, viewsOnly boo
 
 	specs, err := c.client.Database(dbName).ListCollectionSpecifications(ctx, bson.D{})
 	if err != nil {
-		return nil, queryError(err.Error())
+		// Fallback to ListCollectionNames for older Mongo-compatible engines (DocumentDB / CosmosDB).
+		names, nerr := c.client.Database(dbName).ListCollectionNames(ctx, bson.D{})
+		if nerr != nil {
+			return nil, c.queryErr(err, "list_collections")
+		}
+		if viewsOnly {
+			return []TableInfo{}, nil
+		}
+		out := make([]TableInfo, 0, len(names))
+		for _, name := range names {
+			if strings.HasPrefix(name, "system.") {
+				continue
+			}
+			out = append(out, TableInfo{Schema: dbName, Name: name, Kind: "table"})
+		}
+		sort.Slice(out, func(i, j int) bool {
+			return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+		})
+		return out, nil
 	}
 
 	out := make([]TableInfo, 0, len(specs))
@@ -378,13 +506,13 @@ func (d *MongoDriver) DescribeTable(connID, schema, table string) (TableDescript
 	coll := c.client.Database(schema).Collection(table)
 	cur, err := coll.Find(ctx, bson.D{}, options.Find().SetLimit(sampleLimit))
 	if err != nil {
-		return TableDescription{}, queryError(err.Error())
+		return TableDescription{}, c.queryErr(err, "describe_table")
 	}
 	defer cur.Close(ctx)
 
 	var docs []bson.D
 	if err := cur.All(ctx, &docs); err != nil {
-		return TableDescription{}, queryError(err.Error())
+		return TableDescription{}, c.queryErr(err, "describe_table")
 	}
 
 	return TableDescription{
@@ -509,7 +637,7 @@ func (d *MongoDriver) ExecuteQuery(connID string, req QueryRequest) (QueryResult
 		if dbErr, ok := execErr.(*DatabaseError); ok {
 			return QueryResult{}, dbErr
 		}
-		return QueryResult{}, queryError(execErr.Error())
+		return QueryResult{}, c.queryErr(execErr, "")
 	}
 	res.QueryID = req.QueryID
 	res.ElapsedMs = time.Since(start).Milliseconds()

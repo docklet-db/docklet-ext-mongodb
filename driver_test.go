@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 func strPtr(s string) *string { return &s }
@@ -249,5 +250,38 @@ func TestInferColumnsFromDocs(t *testing.T) {
 	}
 	if byName["tags"].DataType != "Array" || !byName["tags"].Nullable {
 		t.Fatalf("tags should be nullable Array: %+v", byName["tags"])
+	}
+}
+
+func TestFormatMongoServerVersionAndErrorContext(t *testing.T) {
+	if got := formatMongoServerVersion(bson.M{"version": "7.0.5"}); got != "MongoDB 7.0.5" {
+		t.Fatalf("standard MongoDB version mismatch: %q", got)
+	}
+	if got := formatMongoServerVersion(bson.M{"version": "7.0.5", "modules": bson.A{"enterprise"}}); got != "MongoDB 7.0.5 (Enterprise)" {
+		t.Fatalf("Enterprise version mismatch: %q", got)
+	}
+	if got := formatMongoServerVersion(bson.M{"version": "7.0.42", "ferretdb": bson.M{"version": "v1.24.0"}}); got != "FerretDB v1.24.0 (MongoDB 7.0.42)" {
+		t.Fatalf("FerretDB version mismatch: %q", got)
+	}
+	if got := formatMongoServerVersion(bson.M{"version": "5.0.0", "gitVersion": "docdb-5.0"}); got != "Amazon DocumentDB (5.0.0)" {
+		t.Fatalf("DocumentDB version mismatch: %q", got)
+	}
+	if got := formatMongoServerVersion(bson.M{"version": "4.2.0", "_t": "BuildInfoResponse"}); got != "Azure Cosmos DB (MongoDB 4.2.0)" {
+		t.Fatalf("CosmosDB version mismatch: %q", got)
+	}
+	if got := formatMongoServerVersion(bson.M{"version": "7.0.5", "psmdbVersion": "7.0.5-3"}); got != "Percona MongoDB 7.0.5-3" {
+		t.Fatalf("Percona version mismatch: %q", got)
+	}
+
+	err := mongoQueryError(
+		mongo.CommandError{Code: 13, Name: "Unauthorized", Message: "not authorized on admin"},
+		"Amazon DocumentDB (5.0.0)",
+		"list_collections",
+	)
+	if err.SQLState == nil || *err.SQLState != "MONGO-13" {
+		t.Fatalf("expected MONGO-13 SQLState, got %#v", err.SQLState)
+	}
+	if !strings.Contains(err.Message, "server: Amazon DocumentDB (5.0.0)") || !strings.Contains(err.Message, "Code 13 (Unauthorized)") || !strings.Contains(err.Message, "op: list_collections") {
+		t.Fatalf("missing diagnostic context in error message: %q", err.Message)
 	}
 }
